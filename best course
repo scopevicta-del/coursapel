@@ -1,0 +1,383 @@
+// ========================
+// FULLSTACK DROPCOURSE CLONE
+// Folder Structure: Copy each folder/file as indicated
+// ========================
+
+// ========================
+// /server/package.json
+// ========================
+{
+  "name": "dropcourse-clone-server",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "mongoose": "^7.6.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "jsonwebtoken": "^9.0.2",
+    "bcryptjs": "^2.4.3",
+    "stripe": "^12.18.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  }
+}
+
+// ========================
+// /server/.env
+// ========================
+MONGODB_URI=your_mongodb_uri_here
+JWT_SECRET=your_jwt_secret_here
+STRIPE_SECRET=your_stripe_secret_key_here
+STRIPE_WEBHOOK_SECRET=your_stripe_webhook_secret_here
+CLIENT_URL=http://localhost:3000
+
+// ========================
+// /server/index.js
+// ========================
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const dotenv = require('dotenv');
+dotenv.config();
+
+const app = express();
+app.use(cors({ origin: process.env.CLIENT_URL, credentials: true }));
+app.use(express.json());
+
+mongoose.connect(process.env.MONGODB_URI, { useNewUrlParser: true, useUnifiedTopology: true })
+.then(()=>console.log('MongoDB connected'))
+.catch(err=>console.error(err));
+
+// Routes
+app.use('/api/courses', require('./routes/courses'));
+app.use('/api/payouts', require('./routes/payouts'));
+app.use('/api/analytics', require('./routes/analytics'));
+app.use('/api/notifications', require('./routes/notifications'));
+app.use('/api/broadcasts', require('./routes/broadcasts'));
+app.use('/api/payments', require('./routes/payments')); // includes Stripe webhook
+
+app.listen(4000, ()=>console.log('Server running on port 4000'));
+
+// ========================
+// /server/models/User.js
+// ========================
+const mongoose = require('mongoose');
+const UserSchema = new mongoose.Schema({
+  name: String,
+  email: { type: String, unique: true },
+  password: String,
+  role: { type: String, enum: ['student','creator','admin'], default: 'student' },
+  stripeAccountId: String
+});
+module.exports = mongoose.model('User', UserSchema);
+
+// ========================
+// /server/models/Course.js
+// ========================
+const CourseSchema = new mongoose.Schema({
+  title: String,
+  description: String,
+  creator: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  lessons: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Lesson' }],
+  price: { type: Number, default: 0 }
+});
+module.exports = mongoose.model('Course', CourseSchema);
+
+// ========================
+// /server/models/Lesson.js
+// ========================
+const LessonSchema = new mongoose.Schema({
+  title: String,
+  content: String,
+  contentType: { type: String, enum: ['video','text'], default: 'video' },
+  fileUrl: String,
+  order: Number
+});
+module.exports = mongoose.model('Lesson', LessonSchema);
+
+// ========================
+// /server/models/Enrollment.js
+// ========================
+const EnrollmentSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  course: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
+  amount: { type: Number, default:0 },
+  createdAt: { type: Date, default: Date.now }
+});
+module.exports = mongoose.model('Enrollment', EnrollmentSchema);
+
+// ========================
+// /server/models/Progress.js
+// ========================
+const ProgressSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  course: { type: mongoose.Schema.Types.ObjectId, ref: 'Course' },
+  lesson: { type: mongoose.Schema.Types.ObjectId, ref: 'Lesson' },
+  watchedSeconds: { type: Number, default: 0 },
+  completed: { type: Boolean, default: false },
+  updatedAt: { type: Date, default: Date.now }
+});
+ProgressSchema.index({ user:1, lesson:1 }, { unique:true });
+module.exports = mongoose.model('Progress', ProgressSchema);
+
+// ========================
+// /server/models/Notification.js
+// ========================
+const NotificationSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  type: String,
+  message: String,
+  data: mongoose.Schema.Types.Mixed,
+  read: { type:Boolean, default:false },
+  createdAt: { type:Date, default:Date.now }
+});
+module.exports = mongoose.model('Notification', NotificationSchema);
+
+// ========================
+// /server/models/Broadcast.js
+// ========================
+const BroadcastSchema = new mongoose.Schema({
+  title: String,
+  message: String,
+  audience: { type: String, enum: ['all','creators','students'], default:'all' },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  createdAt: { type: Date, default: Date.now }
+});
+module.exports = mongoose.model('Broadcast', BroadcastSchema);
+
+// ========================
+// /server/utils/notifier.js
+// ========================
+const EventEmitter = require('events');
+const Notification = require('../models/Notification');
+
+class Notifier extends EventEmitter {
+  async notify(userId, type, message, data={}) {
+    try {
+      const note = await Notification.create({ user:userId, type, message, data });
+      this.emit('notification', note);
+      return note;
+    } catch(err) { console.error(err); }
+  }
+}
+module.exports = new Notifier();
+
+// ========================
+// /server/routes/notifications.js
+// ========================
+const expressN = require('express');
+const routerN = expressN.Router();
+const auth = require('../middleware/auth');
+const Notification = require('../models/Notification');
+const notifier = require('../utils/notifier');
+
+routerN.get('/', auth, async (req,res)=>{ 
+  const notes = await Notification.find({user:req.user._id}).sort('-createdAt').limit(50);
+  res.json(notes);
+});
+routerN.post('/read/:id', auth, async (req,res)=>{
+  const note = await Notification.findOneAndUpdate({ _id:req.params.id, user:req.user._id }, { read:true }, { new:true });
+  res.json(note);
+});
+routerN.post('/read-all', auth, async (req,res)=>{
+  await Notification.updateMany({ user:req.user._id, read:false }, { read:true });
+  res.json({ ok:true });
+});
+
+// SSE stream
+routerN.get('/stream', auth, async (req,res)=>{
+  res.writeHead(200, {
+    Connection:'keep-alive',
+    'Content-Type':'text/event-stream',
+    'Cache-Control':'no-cache'
+  });
+  const onNotify = note=>{
+    if(note.user.toString()===req.user._id.toString())
+      res.write(`data: ${JSON.stringify(note)}\n\n`);
+  };
+  notifier.on('notification', onNotify);
+  req.on('close', ()=>{ notifier.removeListener('notification', onNotify); res.end(); });
+});
+
+module.exports = routerN;
+
+// ========================
+// /server/routes/broadcasts.js
+// ========================
+const expressB = require('express');
+const routerB = expressB.Router();
+const authB = require('../middleware/auth');
+const Broadcast = require('../models/Broadcast');
+const User = require('../models/User');
+const notifierB = require('../utils/notifier');
+
+routerB.post('/', authB, async (req,res)=>{
+  if(req.user.role!=='admin') return res.status(403).json({message:'Forbidden'});
+  const {title,message,audience} = req.body;
+  const broadcast = await Broadcast.create({title,message,audience,createdBy:req.user._id});
+  let users;
+  if(audience==='creators') users = await User.find({role:'creator'});
+  else if(audience==='students') users = await User.find({role:'student'});
+  else users = await User.find({});
+  for(const u of users) await notifierB.notify(u._id,'broadcast',`${title}: ${message}`,{broadcastId:broadcast._id});
+  res.json(broadcast);
+});
+routerB.get('/', authB, async (req,res)=>{
+  if(req.user.role!=='admin') return res.status(403).json({message:'Forbidden'});
+  const broadcasts = await Broadcast.find().sort('-createdAt');
+  res.json(broadcasts);
+});
+module.exports = routerB;
+
+// ========================
+// /server/routes/payouts.js
+// ========================
+const expressP = require('express');
+const routerP = expressP.Router();
+const authP = require('../middleware/auth');
+const UserP = require('../models/User');
+const StripeP = require('stripe');
+const stripe = new StripeP(process.env.STRIPE_SECRET);
+
+routerP.get('/creator', authP, async(req,res)=>{
+  const user = await UserP.findById(req.user._id);
+  if(!user||!user.stripeAccountId) return res.status(400).json({message:'Stripe account not connected'});
+  const account = await stripe.accounts.retrieve(user.stripeAccountId);
+  const payouts = await stripe.payouts.list({limit:20},{stripeAccount:user.stripeAccountId});
+  const upcoming = await stripe.balance.retrieve({stripeAccount:user.stripeAccountId});
+  res.json({account,payouts,upcoming});
+});
+routerP.get('/creator/login-link', authP, async(req,res)=>{
+  const user = await UserP.findById(req.user._id);
+  if(!user.stripeAccountId) return res.status(400).json({message:'Not connected'});
+  const link = await stripe.accounts.createLoginLink(user.stripeAccountId);
+  res.json({url:link.url});
+});
+module.exports = routerP;
+
+// ========================
+// /server/routes/analytics.js
+// ========================
+const expressA = require('express');
+const routerA = expressA.Router();
+const authA = require('../middleware/auth');
+const Enrollment = require('../models/Enrollment');
+const Progress = require('../models/Progress');
+const Course = require('../models/Course');
+const Lesson = require('../models/Lesson');
+const mongoose = require('mongoose');
+
+routerA.post('/progress/watch', authA, async (req,res)=>{
+  const {courseId,lessonId,seconds} = req.body;
+  if(!courseId||!lessonId||!seconds) return res.status(400).json({message:'Missing fields'});
+  const upsert = await Progress.findOneAndUpdate({user:req.user._id,lesson:lessonId},{ $inc:{watchedSeconds:seconds},$set:{course:courseId,updatedAt:new Date()}},{upsert:true,new:true});
+  res.json({progress:upsert});
+});
+
+routerA.post('/progress/complete', authA, async(req,res)=>{
+  const {courseId,lessonId} = req.body;
+  if(!courseId||!lessonId) return res.status(400).json({message:'Missing fields'});
+  const progress = await Progress.findOneAndUpdate({user:req.user._id,lesson:lessonId},{ $set:{completed:true,course:courseId,updatedAt:new Date()}},{upsert:true,new:true});
+  res.json({progress});
+});
+
+routerA.get('/course/:courseId/overview', authA, async(req,res)=>{
+  const course = await Course.findById(req.params.courseId).populate('creator');
+  if(!course) return res.status(404).json({message:'Course not found'});
+  if(req.user.role!=='admin'&&course.creator._id.toString()!==req.user._id.toString()) return res.status(403).json({message:'Forbidden'});
+  const lessons = await Lesson.find({_id:{$in:course.lessons}}).sort('order');
+  const enrollments = await Enrollment.find({course:course._id});
+  const enrolledCount = enrollments.length;
+  const lessonStats=[];
+  for(const lesson of lessons){
+    const totalWatch = await Progress.aggregate([{ $match:{lesson:lesson._id} },{ $group:{_id:'$lesson',avgWatched:{$avg:'$watchedSeconds'},completes:{$sum:{ $cond:['$completed',1,0]}},users:{ $addToSet:'$user'} } }]);
+    const stat = totalWatch[0] || {avgWatched:0,completes:0,users:[]};
+    lessonStats.push({lessonId:lesson._id,title:lesson.title,avgWatched:stat.avgWatched||0,completes:stat.completes||0,uniqueViewers:(stat.users||[]).length});
+  }
+  const enrolledUserIds = enrollments.map(e=>e.user.toString());
+  const totalStudents = enrolledUserIds.length;
+  let fullCompletes=0;
+  if(totalStudents>0 && lessons.length>0){
+    const counts = await Progress.aggregate([{ $match:{course:course._id,completed:true,user:{$in:enrolledUserIds.map(id=>mongoose.Types.ObjectId(id))}}},{ $group:{_id:'$user',completedCount:{$sum:1}}}]);
+    fullCompletes = counts.filter(c=>c.completedCount>=lessons.length).length;
+  }
+  const completionRate = totalStudents===0?0:(fullCompletes/totalStudents)*100;
+  res.json({courseId:course._id,title:course.title,enrolledCount,lessonStats,completionRate});
+});
+
+module.exports = routerA;
+
+// ========================
+// CLIENT SIDE (React)
+// ========================
+// Use Vite or Create React App
+// /client/package.json
+{
+  "name": "dropcourse-clone-client",
+  "version": "1.0.0",
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.17.0",
+    "axios": "^1.6.1",
+    "framer-motion": "^10.12.16"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  }
+}
+
+// /client/src/api.js
+import axios from 'axios';
+const api = axios.create({ baseURL:'http://localhost:4000/api', withCredentials:true });
+export default api;
+
+// /client/src/components/NotificationsDropdown.jsx
+import React,{useState,useEffect} from 'react';
+import api from '../api';
+export default function NotificationsDropdown(){
+  const [notes,setNotes]=useState([]); const [open,setOpen]=useState(false);
+  useEffect(()=>{
+    load();
+    const evtSource=new EventSource(`http://localhost:4000/api/notifications/stream`,{withCredentials:true});
+    evtSource.onmessage=e=>{ const note=JSON.parse(e.data); setNotes(s=>[note,...s]); };
+    return ()=>evtSource.close();
+  },[]);
+  async function load(){ const res=await api.get('/notifications'); setNotes(res.data); }
+  async function markRead(id){ await api.post(`/notifications/read/${id}`); setNotes(s=>s.map(n=>n._id===id?{...n,read:true}:n)); }
+  return (
+    <div className="relative">
+      <button onClick={()=>setOpen(!open)} className="relative">
+        🔔{notes.filter(n=>!n.read).length>0 && <span className="absolute -top-2 -right-2 bg-red-600 text-white text-xs w-5 h-5 rounded-full flex items-center justify-center">{notes.filter(n=>!n.read).length}</span>}
+      </button>
+      {open && <div className="absolute right-0 mt-2 w-80 bg-white border rounded shadow p-2 z-50">
+        <div className="flex justify-between items-center mb-2"><strong>Notifications</strong>
+          <button onClick={()=>{api.post('/notifications/read-all'); setNotes(s=>s.map(n=>({...n,read:true})));}}>Mark all read</button>
+        </div>
+        <div className="max-h-96 overflow-auto">
+          {notes.length===0&&<p className="text-sm text-gray-500">No notifications</p>}
+          {notes.map(n=><div key={n._id} className={`p-2 border-b ${n.read?'bg-white':'bg-gray-50'}`}><div className="flex justify-between">
+            <div><div className="text-sm">{n.message}</div><div className="text-xs text-gray-500">{new Date(n.createdAt).toLocaleString()}</div></div>
+            {!n.read&&<button onClick={()=>markRead(n._id)} className="text-xs text-blue-600">Mark</button>}
+          </div></div>)}
+        </div>
+      </div>}
+    </div>
+  );
+}
+
+// --------------------
+// Other frontend pages (Course Manager, Creator Dashboard, Analytics, Admin Broadcast Page, Lesson Player) follow the same pattern as created before in components/pages.
+// --------------------
+
+// ========================
+// END OF SINGLE GIANT CODE BLOCK
+// ========================
